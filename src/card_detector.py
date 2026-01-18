@@ -10,13 +10,13 @@ import numpy as np
 # MTG card dimensions: 63mm x 88mm
 # Aspect ratio = width/height = 63/88 ≈ 0.716
 MTG_ASPECT_RATIO = 63.0 / 88.0  # ~0.716
-ASPECT_RATIO_TOLERANCE = 0.15  # Allow ±15% tolerance
+ASPECT_RATIO_TOLERANCE = 0.15  # Allow ±15% tolerance for perspective variation
 
 
 class CardDetector:
     """Detects and validates MTG cards in images."""
     
-    def __init__(self, min_card_area: int = 10000, aspect_tolerance: float = ASPECT_RATIO_TOLERANCE):
+    def __init__(self, min_card_area: int = 5000, aspect_tolerance: float = ASPECT_RATIO_TOLERANCE):
         """
         Initialize the card detector.
         
@@ -43,60 +43,76 @@ class CardDetector:
         # Apply Gaussian blur to reduce noise
         blurred = cv2.GaussianBlur(gray, (5, 5), 0)
         
-        # Apply Canny edge detection
-        edges = cv2.Canny(blurred, 50, 150)
+        # Apply Canny edge detection with lower thresholds for better sensitivity
+        edges = cv2.Canny(blurred, 30, 100)
         
-        # Dilate edges to close gaps
+        # Dilate edges to close small gaps (use less iterations to avoid merging contours)
         kernel = np.ones((3, 3), np.uint8)
-        dilated = cv2.dilate(edges, kernel, iterations=2)
+        dilated = cv2.dilate(edges, kernel, iterations=1)
         
         return dilated
     
-    def find_card_contour(self, image: np.ndarray) -> np.ndarray | None:
+    def find_card_contour(self, image: np.ndarray, debug: bool = False) -> np.ndarray | None:
         """
         Find the largest rectangular contour that matches MTG card aspect ratio.
         
         Args:
             image: BGR image from webcam
+            debug: If True, print diagnostic info
             
         Returns:
             4-point contour of the card or None if no valid card found
         """
         edges = self.preprocess_image(image)
         
-        # Find contours
-        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        # Find all contours (including nested ones) using RETR_TREE
+        contours, _ = cv2.findContours(edges, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
         
         # Sort contours by area (largest first)
         contours = sorted(contours, key=cv2.contourArea, reverse=True)
         
-        for contour in contours:
+        if debug:
+            print(f"[DEBUG] Found {len(contours)} contours")
+        
+        for i, contour in enumerate(contours[:10]):  # Check top 10 largest
+            area = cv2.contourArea(contour)
+            
             # Skip small contours
-            if cv2.contourArea(contour) < self.min_card_area:
+            if area < self.min_card_area:
+                if debug and i < 5:
+                    print(f"[DEBUG] Contour {i}: area={area:.0f} - TOO SMALL (min={self.min_card_area})")
                 continue
             
-            # Approximate the contour to a polygon
-            peri = cv2.arcLength(contour, True)
-            approx = cv2.approxPolyDP(contour, 0.02 * peri, True)
+            # Use minAreaRect to get the bounding rectangle directly
+            # This is more robust than requiring exactly 4 vertices from approximation
+            rect = cv2.minAreaRect(contour)
+            box = cv2.boxPoints(rect)
+            box = np.int32(box)
             
-            # Check if it's a quadrilateral (4 points)
-            if len(approx) == 4:
-                # Calculate bounding rectangle to check aspect ratio
-                rect = cv2.minAreaRect(contour)
-                width, height = rect[1]
+            width, height = rect[1]
+            
+            # Ensure width < height (portrait orientation for cards)
+            if width > height:
+                width, height = height, width
+            
+            if height == 0:
+                continue
+            
+            if debug:
+                print(f"[DEBUG] Contour {i}: area={area:.0f}, rect_size=({width:.0f}x{height:.0f})")
                 
-                # Ensure width < height (portrait orientation for cards)
-                if width > height:
-                    width, height = height, width
-                
-                if height == 0:
-                    continue
-                    
-                aspect_ratio = width / height
-                
-                # Check if aspect ratio matches MTG card
-                if abs(aspect_ratio - MTG_ASPECT_RATIO) <= self.aspect_tolerance:
-                    return approx
+            aspect_ratio = width / height
+            
+            if debug:
+                print(f"[DEBUG]   -> aspect_ratio={aspect_ratio:.3f} (target={MTG_ASPECT_RATIO:.3f} ±{self.aspect_tolerance})")
+            
+            # Check if aspect ratio matches MTG card
+            if abs(aspect_ratio - MTG_ASPECT_RATIO) <= self.aspect_tolerance:
+                if debug:
+                    print(f"[DEBUG]   -> MATCH!")
+                return box.reshape(4, 1, 2)
+            elif debug:
+                print(f"[DEBUG]   -> aspect ratio mismatch")
         
         return None
     
@@ -157,6 +173,14 @@ class CardDetector:
         
         # Apply the transform
         warped = cv2.warpPerspective(image, matrix, (card_width, card_height))
+        
+        # Crop inward slightly to remove any edge artifacts from contour detection
+        # This removes background that may have been included due to imperfect contours
+        inset = int(card_width * 0.03)  # 3% inset
+        warped = warped[inset:card_height-inset, inset:card_width-inset]
+        
+        # Resize back to standard dimensions after cropping
+        warped = cv2.resize(warped, (card_width, card_height))
         
         # Auto-orient the card (detect if upside down)
         warped = self.auto_orient_card(warped)
@@ -221,17 +245,18 @@ class CardDetector:
         
         return card_image
     
-    def detect_card(self, image: np.ndarray) -> tuple[bool, np.ndarray | None]:
+    def detect_card(self, image: np.ndarray, debug: bool = False) -> tuple[bool, np.ndarray | None]:
         """
         Detect and extract an MTG card from the image.
         
         Args:
             image: BGR image from webcam
+            debug: If True, print diagnostic info
             
         Returns:
             Tuple of (is_valid_card, extracted_card_image)
         """
-        contour = self.find_card_contour(image)
+        contour = self.find_card_contour(image, debug=debug)
         
         if contour is None:
             return False, None

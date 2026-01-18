@@ -70,7 +70,7 @@ def main():
             print("\nAnalyzing captured image...")
             
             # Detect card
-            is_valid, card_image = detector.detect_card(frame)
+            is_valid, card_image = detector.detect_card(frame, debug=debug)
             
             if not is_valid:
                 print()
